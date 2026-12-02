@@ -24,6 +24,6 @@ export async function login({ phone, password }) {
 export function createSession(user, secret) {
   return {
     user: publicUser(user),
-    token: jwt.sign({}, secret, { subject: user.id, algorithm: 'HS256', expiresIn: '7d' }),
+    token: jwt.sign({ sv: user.sessionVersion ?? 0 }, secret, { subject: user.id, algorithm: 'HS256', expiresIn: '7d' }),
   };
 }

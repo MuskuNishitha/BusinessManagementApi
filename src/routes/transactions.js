@@ -2,11 +2,11 @@ import { body, matchedData, param, query } from 'express-validator';
 import { allowRoles } from '../middlewares/business.middleware.js';
 import validate from '../middlewares/validate.middleware.js';
 import Category from '../models/Category.js';
-import Drawer from '../models/Drawer.js';
 import Transaction from '../models/Transaction.js';
 import ApiError from '../utils/ApiError.js';
 import { dateValue, dayKey, shiftDay } from '../utils/ledgerDate.js';
 import { sendSuccess } from '../utils/ApiResponse.js';
+import { validateLedgerReferences } from '../services/ledgerReferences.js';
 
 const types = ['income', 'expense', 'transfer'];
 const editor = allowRoles('owner', 'manager');
@@ -54,8 +54,6 @@ function dateRange(filters, from, to) {
   filters.date = { ...(start && { $gte: start }), ...(end && { $lte: end }) };
 }
 
-const sameId = (stored, submitted) => !!stored && String(stored) === String(submitted).toLowerCase();
-
 async function ledgerFields(req, { forceTransfer = false, existing } = {}) {
   const { drawerId, toDrawerId, categoryId, type, amount, date, note = '' } = matchedData(req);
   const finalType = forceTransfer ? 'transfer' : type;
@@ -76,20 +74,7 @@ async function ledgerFields(req, { forceTransfer = false, existing } = {}) {
     throw new ApiError(422, 'Select a category for this entry.');
   }
 
-  const reference = (submitted, retained) => ({
-    _id: submitted, ...(!sameId(retained, submitted) && { isDeleted: false }),
-  });
-  const drawerRefs = [reference(drawerId, existing?.drawerId)];
-  if (finalType === 'transfer') drawerRefs.push(reference(toDrawerId, existing?.toDrawerId));
-  const requiredDrawers = await Drawer.countDocuments({
-    businessId: req.businessId, $or: drawerRefs,
-  });
-  if (requiredDrawers !== drawerRefs.length) throw new ApiError(422, 'Select drawers from this business.');
-  if (finalType !== 'transfer' && !await Category.exists({
-    ...reference(categoryId, existing?.categoryId), businessId: req.businessId, type: finalType,
-  })) {
-    throw new ApiError(422, 'Select a category matching the entry type in this business.');
-  }
+  await validateLedgerReferences({ businessId: req.businessId, drawerId, toDrawerId, categoryId, type: finalType, existing });
   return {
     drawerId, type: finalType, amount, date: parsed, note,
     toDrawerId: finalType === 'transfer' ? toDrawerId : null,
@@ -160,6 +145,7 @@ export default function registerTransactions(router) {
     const filter = { ...scope(req), _id: req.params.transactionId };
     const existing = await Transaction.findOne(filter).lean();
     if (!existing) throw new ApiError(404, 'Entry not found.');
+    if (existing.workPaymentId) throw new ApiError(409, 'Correct this payment from its work details.');
     const fields = await ledgerFields(req, { existing });
     const entry = await Transaction.findOneAndUpdate({ ...filter, updatedAt: existing.updatedAt }, fields, {
       returnDocument: 'after', runValidators: true,
@@ -169,9 +155,14 @@ export default function registerTransactions(router) {
   });
   router.delete('/transactions/:transactionId', editor, id, validate, async (req, res) => {
     const entry = await Transaction.findOneAndUpdate({
-      ...scope(req), _id: req.params.transactionId,
+      ...scope(req), _id: req.params.transactionId, workPaymentId: null,
     }, { isDeleted: true });
-    if (!entry) throw new ApiError(404, 'Entry not found.');
+    if (!entry) {
+      if (await Transaction.exists({ ...scope(req), _id: req.params.transactionId, workPaymentId: { $ne: null } })) {
+        throw new ApiError(409, 'Correct this payment from its work details.');
+      }
+      throw new ApiError(404, 'Entry not found.');
+    }
     sendSuccess(res, 200, 'Entry deleted.');
   });
 }

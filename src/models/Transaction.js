@@ -12,6 +12,8 @@ const schema = new mongoose.Schema({
   note: { type: String, default: '', maxlength: 500 },
   createdBy: { type: objectId, ref: 'User', required: true },
   isDeleted: { type: Boolean, default: false },
+  workId: { type: objectId, ref: 'Work' },
+  workPaymentId: { type: objectId, ref: 'WorkPayment' },
 }, { timestamps: true });
 schema.index({ businessId: 1, isDeleted: 1, date: -1, _id: -1 });
 schema.index({ businessId: 1, isDeleted: 1, drawerId: 1, date: -1, _id: -1 });

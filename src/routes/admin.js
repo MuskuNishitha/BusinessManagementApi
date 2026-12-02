@@ -7,6 +7,7 @@ import Business from '../models/Business.js';
 import Transaction from '../models/Transaction.js';
 import User from '../models/User.js';
 import { periodRange, summarize } from '../services/reports.js';
+import { issuePasswordReset } from '../services/passwordReset.js';
 import ApiError from '../utils/ApiError.js';
 import { dateValue } from '../utils/ledgerDate.js';
 import { sendSuccess } from '../utils/ApiResponse.js';
@@ -103,10 +104,18 @@ export default function adminRoutes(secret) {
     sendSuccess(res, 200, 'Statistics loaded.', { users, activeUsers, businesses: ids.length, transactions, summary });
   });
 
+  router.post('/users/:userId/password-reset', param('userId').isMongoId(), validate, async (req, res) => {
+    const { userId } = matchedData(req);
+    const data = await issuePasswordReset(userId, req.user._id);
+    sendSuccess(res, 201, 'Password reset code issued.', data);
+  });
+
   router.patch('/users/:userId/block', param('userId').isMongoId(),
     body('blocked').custom(value => typeof value === 'boolean'), validate, async (req, res) => {
       const { userId, blocked } = matchedData(req);
-      const user = await User.findOneAndUpdate({ _id: userId, role: 'user' }, { isActive: !blocked }, {
+      const update = { $set: { isActive: !blocked } };
+      if (blocked) update.$unset = { passwordReset: 1 };
+      const user = await User.findOneAndUpdate({ _id: userId, role: 'user' }, update, {
         returnDocument: 'after',
         projection: 'name phone role isActive',
       });

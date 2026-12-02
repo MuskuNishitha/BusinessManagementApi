@@ -16,3 +16,4 @@ export const registerRules = [
 ];
 
 export const loginRules = [phone(), password(1)];
+export const resetRules = [phone(), body('code').isString().bail().trim().isHexadecimal().isLength({ min: 32, max: 32 }), password(8)];

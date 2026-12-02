@@ -15,7 +15,9 @@ export function requireAuth(secret) {
       throw new ApiError(401, 'Sign in to continue.');
     }
     const user = await User.findById(claims.sub);
-    if (!user?.isActive) throw new ApiError(401, 'Sign in to continue.');
+    if (!user?.isActive || (claims.sv ?? 0) !== (user.sessionVersion ?? 0)) {
+      throw new ApiError(401, 'Sign in to continue.');
+    }
     req.user = user;
     next();
   };

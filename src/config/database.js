@@ -5,8 +5,9 @@ import Category from '../models/Category.js';
 import Drawer from '../models/Drawer.js';
 import Member from '../models/Member.js';
 import Transaction from '../models/Transaction.js';
+import Work, { WorkEntry, WorkPayment } from '../models/Work.js';
 
 export async function connectDatabase(uri) {
   await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
-  await Promise.all([User, Business, Category, Drawer, Member, Transaction].map(model => model.init()));
+  await Promise.all([User, Business, Category, Drawer, Member, Transaction, Work, WorkEntry, WorkPayment].map(model => model.init()));
 }

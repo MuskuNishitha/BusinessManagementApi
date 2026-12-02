@@ -1,9 +1,12 @@
 import { Router } from 'express';
 import { rateLimit } from 'express-rate-limit';
+import { matchedData } from 'express-validator';
+import { completePasswordReset } from '../../services/passwordReset.js';
+import { sendSuccess } from '../../utils/ApiResponse.js';
 import { requireAuth } from '../../middlewares/auth.middleware.js';
 import validate from '../../middlewares/validate.middleware.js';
 import { getAccount, loginAccount, registerAccount } from './auth.controller.js';
-import { loginRules, registerRules } from './auth.validator.js';
+import { loginRules, registerRules, resetRules } from './auth.validator.js';
 
 export default function authRoutes(secret) {
   const router = Router();
@@ -21,6 +24,10 @@ export default function authRoutes(secret) {
   });
   router.post('/register', limit, registerRules, validate, registerAccount(secret));
   router.post('/login', limit, loginRules, validate, loginAccount(secret));
+  router.post('/reset-password', limit, resetRules, validate, async (req, res) => {
+    await completePasswordReset(matchedData(req));
+    sendSuccess(res, 200, 'Password updated. Sign in with your new password.');
+  });
   router.get('/me', requireAuth(secret), getAccount);
   return router;
 }
