@@ -12,13 +12,14 @@ import Drawer from '../src/models/Drawer.js';
 import Member from '../src/models/Member.js';
 import Transaction from '../src/models/Transaction.js';
 import User from '../src/models/User.js';
+import Work, { WorkEntry, WorkPayment } from '../src/models/Work.js';
 import { dayKey, shiftDay } from '../src/utils/ledgerDate.js';
 
 const suite = process.env.BM_ATLAS_TEST === '1' ? describe : describe.skip;
 suite('Atlas ledger HTTP integration', () => {
   const run = new Types.ObjectId().toString();
   const name = 'BM integration ' + run;
-  const phones = ['991', '992', '993', '994', '995', '996'].map(prefix =>
+  const phones = ['991', '992', '993', '994', '995', '996', '997', '998', '999'].map(prefix =>
     prefix + BigInt('0x' + run.slice(-8)).toString().padStart(10, '0'));
   const password = 'temporary-integration-password';
   let server;
@@ -39,6 +40,9 @@ suite('Atlas ledger HTTP integration', () => {
         const owners = users.map(user => user._id);
         const businesses = await Business.find({ ownerId: { $in: owners } }).select('_id').lean();
         for (const { _id: businessId } of businesses) {
+          await WorkPayment.deleteMany({ businessId });
+          await WorkEntry.deleteMany({ businessId });
+          await Work.deleteMany({ businessId });
           await Transaction.deleteMany({ businessId });
           await Drawer.deleteMany({ businessId });
           await Category.deleteMany({ businessId });
@@ -214,5 +218,97 @@ suite('Atlas ledger HTTP integration', () => {
     expect((await call('get', '/auth/me', token)).status).toBe(401);
     expect((await call('patch', block, admin).send({ blocked: false })).body.data.isActive).toBe(true);
     expect((await call('get', '/auth/me', token)).status).toBe(200);
+    expect((await call('get', '/admin/works', token)).status).toBe(403);
+    const base = '/businesses/' + businessId;
+    await call('put', base + '/work-settings', token).send({ enabled: true, defaultCalculationType: 'fixed' }).expect(200);
+    const work = await call('post', base + '/works', token).send({ name: 'Admin work test', customer: 'Test customer', startDate: dayKey(), rate: 45000 }).expect(201);
+    const workId = work.body.data._id;
+    await call('post', `${base}/works/${workId}/entries`, token).send({ date: dayKey(), requestId: 'admin-test-work-entry' }).expect(201);
+    expect((await call('get', '/admin/works?businessId=' + businessId, admin)).body.data.items).toMatchObject([{ _id: workId, businessId }]);
+    expect((await call('get', '/admin/works/' + workId, admin).expect(200)).body.data).toMatchObject({ entryTotal: 1, summary: { amount: 45000, cashFlow: 0 } });
   }, 35000);
+
+  test('settles work atomically and preserves ledger history, balances, and permissions', async () => {
+    const { token } = await register(6);
+    const { token: staff, user } = await register(7);
+    const { token: manager, user: managerUser } = await register(8);
+    const created = await call('post', '/businesses', token).send({ name: 'Work test ' + run }).expect(201);
+    const other = await call('post', '/businesses', token).send({ name: 'Isolation test ' + run }).expect(201);
+    const businessId = created.body.data._id;
+    const base = '/businesses/' + businessId;
+    const collection = base + '/works';
+    const today = dayKey();
+    const fields = { name: 'Work test', customer: 'Test customer', startDate: today, rate: 300000 };
+    await call('post', collection, token).send(fields).expect(409);
+    await call('post', base + '/members', token).send({ phone: user.phone, role: 'staff' }).expect(201);
+    await call('post', base + '/members', token).send({ phone: managerUser.phone, role: 'manager' }).expect(201);
+    const settings = { enabled: true, defaultCalculationType: 'hourly' };
+    await call('put', base + '/work-settings', manager).send(settings).expect(403);
+    await call('put', base + '/work-settings', token).send(settings).expect(200);
+    await call('get', collection, staff).expect(403);
+    await call('get', collection, manager).expect(200);
+    const direct = await call('post', collection, token).send(fields).expect(201);
+    expect(direct.body.data).toMatchObject({ source: 'direct', calculationType: 'hourly' });
+    const directPath = `${collection}/${direct.body.data._id}`;
+    const entry = { date: today, units: '8.5', requestId: 'initial-entry-direct' };
+    await call('post', directPath + '/entries', token).send(entry).expect(201);
+    const data = await call('get', directPath, token).expect(200);
+    expect(data.body.data.summary).toMatchObject({ units: 8.5, amount: 2550000, commission: 0, expenses: 0, cashFlow: 0 });
+    await call('get', `/businesses/${other.body.data._id}/works/${direct.body.data._id}`, token).expect(404);
+
+    const agentFields = { ...fields, calculationType: 'hourly', source: 'agent', agent: 'Test agent', commissionType: 'perUnit', commissionRate: 20000 };
+    const agent = await call('post', collection, manager).send(agentFields).expect(201);
+    const path = `${collection}/${agent.body.data._id}`;
+    const drawers = (await call('get', base + '/drawers', token).expect(200)).body.data;
+    const drawerId = drawers.find(drawer => drawer.type === 'cash')._id;
+    const categories = (await call('get', base + '/categories', token).expect(200)).body.data;
+    const income = categories.find(category => category.type === 'income')._id;
+    const expense = categories.find(category => category.type === 'expense')._id;
+    const balance = async () => (await call('get', `${base}/drawers/${drawerId}`, token).expect(200)).body.data.balance;
+    const initial = { date: today, units: '10', requestId: 'initial-agent-entry', expenses: [
+      { categoryId: expense, amount: 100000, paidAmount: 25000, drawerId },
+      { categoryId: expense, amount: 450000 },
+    ] };
+    await call('post', path + '/entries', token).send({ ...initial, expenses: [{ ...initial.expenses[0], paidAmount: 200000 }] }).expect(409);
+    expect(await balance()).toBe(0);
+    const first = (await call('post', path + '/entries', token).send(initial).expect(201)).body.data;
+    const replay = (await call('post', path + '/entries', token).send(initial).expect(201)).body.data;
+    expect(replay._id).toBe(first._id);
+    expect(await balance()).toBe(-25000);
+    const second = (await call('post', path + '/entries', token).send({ date: today, units: '1.5', rate: 100000, commissionOverride: 0, requestId: 'second-agent-entry' }).expect(201)).body.data;
+    await call('put', `${path}/entries/${second._id}`, token).send({ date: today, units: '2', rate: 100000, commissionOverride: 0, requestId: 'change-agent-entry', updatedAt: second.updatedAt }).expect(200);
+    await call('put', `${path}/entries/${first._id}`, token).send({ ...initial, requestId: 'change-paid-entry', updatedAt: first.updatedAt }).expect(409);
+
+    const payment = { kind: 'customer', amount: 1000000, categoryId: income, drawerId, date: today, requestId: 'customer-payment-one' };
+    const received = await Promise.all([1, 2].map(() => call('post', path + '/payments', token).send(payment).expect(201)));
+    expect(received[0].body.data._id).toBe(received[1].body.data._id);
+    const transactionId = received[0].body.data._id;
+    const ledgerPath = `${base}/transactions/${transactionId}`;
+    expect((await call('get', ledgerPath, token).expect(200)).body.data.workPaymentId).toBe(transactionId);
+    await call('delete', ledgerPath, token).expect(409);
+    await call('put', ledgerPath, token).send({ ...payment, type: 'income' }).expect(409);
+    await call('post', path + '/payments', token).send({ ...payment, requestId: 'excess-customer-payment', amount: 2300000 }).expect(409);
+    await call('post', path + '/payments', token).send({ ...payment, entryId: first._id, kind: 'commission', categoryId: expense, amount: 50000, requestId: 'agent-partial-payment' }).expect(201);
+    await call('post', path + '/payments', token).send({ ...payment, entryId: first._id, expenseId: first.expenses[0]._id, kind: 'expense', amount: 15000, requestId: 'work-expense-partial' }).expect(201);
+    const summary = (await call('get', path, token).expect(200)).body.data;
+    expect(summary).toMatchObject({ summary: { units: 12, amount: 3200000, commission: 200000, expenses: 550000, paid: 90000, cashFlow: 910000 }, entryTotal: 2, paymentTotal: 4 });
+    expect(summary.paidByTarget[first._id]).toBe(50000);
+    expect(await balance()).toBe(910000);
+
+    await call('put', path, token).send({ ...agentFields, revision: summary.revision, status: 'completed' }).expect(200);
+    await call('post', path + '/entries', token).send({ ...initial, requestId: 'after-completion-entry' }).expect(409);
+    await call('post', path + '/payments', token).send({ ...payment, requestId: 'after-completion-payment', amount: 200000 }).expect(201);
+    const completed = (await call('get', path, token).expect(200)).body.data;
+    await call('put', path, token).send({ ...agentFields, revision: completed.revision, status: 'cancelled' }).expect(200);
+    expect(await balance()).toBe(1110000);
+    const correction = `${path}/payments/${transactionId}/reverse`;
+    await call('post', correction, manager).send({ reason: 'Test correction' }).expect(403);
+    await call('post', correction, token).send({ reason: 'Test correction' }).expect(200);
+    await call('post', correction, token).send({ reason: 'Repeated request' }).expect(200);
+    expect(await balance()).toBe(110000);
+    await call('put', base + '/work-settings', token).send({ ...settings, enabled: false }).expect(200);
+    const history = (await call('get', path, token).expect(200)).body.data;
+    expect(history).toMatchObject({ status: 'cancelled', summary: { customerPending: 3000000, cashFlow: 110000 }, paymentTotal: 5 });
+    expect(history.payments.find(item => item._id === transactionId)).toMatchObject({ reversalReason: 'Test correction' });
+  }, 90000);
 });

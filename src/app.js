@@ -7,6 +7,7 @@ import businessRoutes from './routes/businesses.js';
 import registerTransactions from './routes/transactions.js';
 import registerReports from './routes/reports.js';
 import registerMembers from './routes/members.js';
+import registerWorks from './routes/works.js';
 import adminRoutes from './routes/admin.js';
 import handleError from './middlewares/error.middleware.js';
 import ApiError from './utils/ApiError.js';
@@ -27,6 +28,7 @@ export default function createApp({ jwtSecret, logStream }) {
     registerTransactions(router);
     registerReports(router);
     registerMembers(router);
+    registerWorks(router);
   }));
   app.use((req, res, next) => next(new ApiError(404, 'Route not found.')));
   app.use(handleError);

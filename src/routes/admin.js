@@ -8,6 +8,8 @@ import Transaction from '../models/Transaction.js';
 import User from '../models/User.js';
 import { periodRange, summarize } from '../services/reports.js';
 import { issuePasswordReset } from '../services/passwordReset.js';
+import { listWorks, workDetails } from '../services/works.js';
+import { workHistoryRules, workListRules } from './works.js';
 import ApiError from '../utils/ApiError.js';
 import { dateValue } from '../utils/ledgerDate.js';
 import { sendSuccess } from '../utils/ApiResponse.js';
@@ -61,6 +63,20 @@ export default function adminRoutes(secret) {
     const filter = options.q ? { name: pattern(options.q) } : {};
     const data = await paginate(Business, filter, options, cursor => cursor.populate('ownerId', 'name phone'));
     sendSuccess(res, 200, 'Businesses loaded.', data);
+  });
+
+  router.get('/works', workListRules, query('businessId').optional().isMongoId(), validate, async (req, res) => {
+    const data = await listWorks(matchedData(req));
+    const ids = [...new Set(data.items.map(item => String(item.businessId)))];
+    const businesses = await Business.find({ _id: { $in: ids } }).select('name').lean();
+    const names = new Map(businesses.map(item => [String(item._id), item.name]));
+    data.items = data.items.map(item => ({ ...item, businessName: names.get(String(item.businessId)) }));
+    sendSuccess(res, 200, 'Works loaded.', data);
+  });
+  router.get('/works/:workId', param('workId').isMongoId(), workHistoryRules, validate, async (req, res) => {
+    const work = await workDetails({ _id: req.params.workId }, matchedData(req));
+    const business = await Business.findById(work.businessId).select('name').lean();
+    sendSuccess(res, 200, 'Work loaded.', { ...work, businessName: business?.name });
   });
 
   router.get('/transactions', paging, ledgerFilters, validate, async (req, res) => {
