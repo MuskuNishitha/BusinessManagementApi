@@ -1,0 +1,12 @@
+import mongoose from 'mongoose';
+import User from '../models/User.js';
+import Business from '../models/Business.js';
+import Category from '../models/Category.js';
+import Drawer from '../models/Drawer.js';
+import Member from '../models/Member.js';
+import Transaction from '../models/Transaction.js';
+
+export async function connectDatabase(uri) {
+  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
+  await Promise.all([User, Business, Category, Drawer, Member, Transaction].map(model => model.init()));
+}
