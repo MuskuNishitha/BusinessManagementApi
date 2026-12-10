@@ -18,7 +18,7 @@ npm.cmd run lint
 npm.cmd test
 ```
 
-Set `$env:BM_ATLAS_TEST = '1'` to also test the HTTP server against Atlas using temporary accounts and businesses. See [API.md](docs/API.md) for the endpoint contract.
+Set `$env:BM_ATLAS_TEST = '1'` and `$env:BM_TEST_MONGO_URI` to a dedicated MongoDB replica-set test database before running the HTTP integration suite. Use a disposable database with test-only credentials. The suite requires a separate URI from `MONGO_URI` and creates and deletes its own test records. See [API.md](docs/API.md) for the endpoint contract and [Harvesting walkthrough](docs/harvesting-workflow.md) for local setup.
 
 ## Deploy to Vercel
 

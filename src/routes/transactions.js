@@ -147,6 +147,7 @@ export default function registerTransactions(router) {
     if (!existing) throw new ApiError(404, 'Entry not found.');
     if (existing.workPaymentId) throw new ApiError(409, 'Correct this payment from its work details.');
     const fields = await ledgerFields(req, { existing });
+    if (existing.machineId && fields.type !== 'expense') throw new ApiError(422, 'Machine expenses must stay in the expense ledger.');
     const entry = await Transaction.findOneAndUpdate({ ...filter, updatedAt: existing.updatedAt }, fields, {
       returnDocument: 'after', runValidators: true,
     });

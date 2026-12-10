@@ -1,3 +1,5 @@
+import mongoose from 'mongoose';
+import Category from '../models/Category.js';
 import { body, matchedData, param, query } from 'express-validator';
 import { allowRoles } from '../middlewares/business.middleware.js';
 import validate from '../middlewares/validate.middleware.js';
@@ -17,12 +19,15 @@ import {
   writeWorkEntry,
 } from '../services/works.js';
 
+import registerHarvesting from './harvesting.js';
+
 const manage = allowRoles('owner', 'manager');
 const owner = allowRoles('owner');
 const workId = param('workId').isMongoId();
 const entryId = param('entryId').isMongoId();
 const paymentId = param('paymentId').isMongoId();
 export const workListRules = [
+  query('kind').optional().isIn(['regular', 'harvesting']),
   query('status').optional().isIn(statuses),
   query('q').optional().isString().bail().trim().isLength({ max: 100 }),
   query('page').optional().isInt({ min: 1, max: 100000 }).toInt(),
@@ -31,23 +36,41 @@ export const workListRules = [
 export const workHistoryRules = ['entryPage', 'paymentPage'].map((field) =>
   query(field).optional().isInt({ min: 1, max: 100000 }).toInt(),
 );
-const scope = (req) => ({ businessId: req.businessId, _id: req.params.workId });
+const scope = (req) => ({ businessId: req.businessId, _id: req.params.workId, kind: { $ne: 'harvesting' } });
 
 export default function registerWorks(router) {
+  registerHarvesting(router);
   router.put(
     '/work-settings',
     owner,
     [
+      ...['address', 'proprietor', 'phone', 'devotionalHeading', 'acknowledgmentEn', 'acknowledgmentTe'].map(field =>
+        body('billProfile.' + field).optional().isString().bail().trim().isLength({ max: 250 })),
+      body('harvestingEnabled').optional().custom((value) => typeof value === 'boolean'),
       body('enabled').custom((value) => typeof value === 'boolean'),
       body('defaultCalculationType').isIn(calculationTypes),
     ],
     validate,
     async (req, res) => {
-      const business = await Business.findByIdAndUpdate(
-        req.businessId,
-        { workManagement: matchedData(req) },
-        { returnDocument: 'after' },
-      );
+      const settings = matchedData(req);
+      const { billProfile = {}, ...options } = settings;
+      const fields = Object.fromEntries([
+        ...Object.entries(options).map(([key, value]) => ['workManagement.' + key, value]),
+        ...Object.entries(billProfile).map(([key, value]) => ['workManagement.billProfile.' + key, value]),
+      ]);
+      const business = await mongoose.connection.transaction(async (session) => {
+        const result = await Business.findByIdAndUpdate(req.businessId, { $set: fields }, { returnDocument: 'after', session });
+        if (result?.workManagement.enabled && settings.harvestingEnabled === true) {
+          for (const name of ['Diesel', 'Driver food', 'Repairs', 'Maintenance', 'Spare parts', 'Transport', 'Labour', 'Other']) {
+            await Category.updateOne(
+              { businessId: req.businessId, type: 'expense', name, isDeleted: false },
+              { $setOnInsert: { businessId: req.businessId, type: 'expense', name, isDeleted: false } },
+              { upsert: true, session },
+            );
+          }
+        }
+        return result;
+      });
       if (!business) throw new ApiError(404, 'Business not found.');
       sendSuccess(res, 200, 'Work settings saved.', business.workManagement);
     },
@@ -56,6 +79,7 @@ export default function registerWorks(router) {
   router.get('/works', manage, workListRules, validate, async (req, res) => {
     const data = await listWorks({
       ...matchedData(req),
+      kind: 'regular',
       businessId: req.businessId,
     });
     sendSuccess(res, 200, 'Works loaded.', data);

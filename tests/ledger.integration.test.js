@@ -6,6 +6,7 @@ import request from 'supertest';
 import createApp from '../src/app.js';
 import { connectDatabase } from '../src/config/database.js';
 import { readEnv } from '../src/config/env.js';
+import { Customer, Machine } from '../src/models/Harvesting.js';
 import Business from '../src/models/Business.js';
 import Category from '../src/models/Category.js';
 import Drawer from '../src/models/Drawer.js';
@@ -19,14 +20,18 @@ const suite = process.env.BM_ATLAS_TEST === '1' ? describe : describe.skip;
 suite('Atlas ledger HTTP integration', () => {
   const run = new Types.ObjectId().toString();
   const name = 'BM integration ' + run;
-  const phones = ['991', '992', '993', '994', '995', '996', '997', '998', '999'].map(prefix =>
+  const phones = ['991', '992', '993', '994', '995', '996', '997', '998', '999', '990', '989'].map(prefix =>
     prefix + BigInt('0x' + run.slice(-8)).toString().padStart(10, '0'));
   const password = 'temporary-integration-password';
+  const testUri = process.env.BM_TEST_MONGO_URI;
   let server;
 
   beforeAll(async () => {
-    const { mongoUri, jwtSecret } = readEnv();
-    await connectDatabase(mongoUri);
+    if (!testUri || testUri === process.env.MONGO_URI) {
+      throw new Error('Set BM_TEST_MONGO_URI to a dedicated test replica set database.');
+    }
+    const { jwtSecret } = readEnv();
+    await connectDatabase(testUri);
     server = await new Promise(resolve => {
       const listener = createApp({ jwtSecret }).listen(0, '127.0.0.1', () => resolve(listener));
     });
@@ -43,6 +48,8 @@ suite('Atlas ledger HTTP integration', () => {
           await WorkPayment.deleteMany({ businessId });
           await WorkEntry.deleteMany({ businessId });
           await Work.deleteMany({ businessId });
+          await Machine.deleteMany({ businessId });
+          await Customer.deleteMany({ businessId });
           await Transaction.deleteMany({ businessId });
           await Drawer.deleteMany({ businessId });
           await Category.deleteMany({ businessId });
@@ -190,7 +197,7 @@ suite('Atlas ledger HTTP integration', () => {
   test('the seed creates a platform admin who can block and unblock ordinary accounts', async () => {
     const { token, user } = await register(4);
     const seed = await promisify(execFile)(process.execPath, ['src/seedAdmin.js'], {
-      env: { ...process.env, ADMIN_NAME: name, ADMIN_PHONE: phones[5], ADMIN_PASSWORD: password },
+      env: { ...process.env, MONGO_URI: testUri, ADMIN_NAME: name, ADMIN_PHONE: phones[5], ADMIN_PASSWORD: password },
       timeout: 20000,
     });
     expect(seed.stdout).toContain('Administrator created.');
@@ -227,6 +234,113 @@ suite('Atlas ledger HTTP integration', () => {
     expect((await call('get', '/admin/works?businessId=' + businessId, admin)).body.data.items).toMatchObject([{ _id: workId, businessId }]);
     expect((await call('get', '/admin/works/' + workId, admin).expect(200)).body.data).toMatchObject({ entryTotal: 1, summary: { amount: 45000, cashFlow: 0 } });
   }, 35000);
+
+  test('groups harvesting works, serializes overlaps, and finalizes a ledger-backed bill', async () => {
+    const { token } = await register(9);
+    const { token: staff, user } = await register(10);
+    const { body } = await call('post', '/businesses', token).send({ name: 'Harvesting ' + run }).expect(201);
+    const base = '/businesses/' + body.data._id;
+    const harvest = base + '/harvesting';
+    const date = dayKey();
+    const tomorrow = shiftDay(date, 1);
+    const get = async path => (await call('get', path, token).expect(200)).body.data;
+    const post = async (path, data, status = 201) => (await call('post', path, token).send(data).expect(status)).body.data;
+    const put = async (path, data) => (await call('put', path, token).send(data).expect(200)).body.data;
+    const settings = { enabled: true, defaultCalculationType: 'hourly' };
+    await call('get', harvest + '/machines', token).expect(409);
+    await put(base + '/work-settings', { ...settings, harvestingEnabled: true, billProfile: {
+      address: 'Test village', proprietor: 'Test proprietor', phone: '9000000000',
+      devotionalHeading: 'Test heading', acknowledgmentEn: 'Test acknowledgment',
+    } });
+    await post(base + '/members', { phone: user.phone, role: 'staff' });
+    await call('get', harvest + '/machines', staff).expect(403);
+    const machine = await post(harvest + '/machines', { name: 'Harvester 01', rate: 250000 });
+    const second = await post(harvest + '/machines', { name: 'Harvester 02', rate: 220000 });
+    const other = await post('/businesses', { name: 'Separate harvesting ' + run });
+    await put('/businesses/' + other._id + '/work-settings', { ...settings, harvestingEnabled: true });
+    await post('/businesses/' + other._id + '/harvesting/works', {
+      customer: 'Farmer A', date, machineId: machine._id, requestId: 'harvest-foreign-record',
+    }, 404);
+    const a = await post(harvest + '/works', { customer: 'Farmer A', date, machineId: machine._id, rate: 250000, saveCustomerRate: true, requestId: 'harvest-customer-a' });
+    const b = await post(harvest + '/works', { customer: 'Farmer B', date, machineId: machine._id, requestId: 'harvest-customer-b' });
+    const aPath = harvest + '/works/' + a._id;
+    const bPath = harvest + '/works/' + b._id;
+    const drawerId = (await get(base + '/drawers')).find(item => item.type === 'cash')._id;
+    const categories = await get(base + '/categories');
+    const payment = { kind: 'customer', date, amount: 100000, drawerId, categoryId: categories.find(item => item.name === 'Sales')._id, requestId: 'harvest-advance-1' };
+    const advance = await post(aPath + '/payments', payment);
+    expect((await post(aPath + '/payments', payment))._id).toBe(advance._id);
+    const timed = (key, from, to, extra = {}) => ({
+      date, startedAt: date + 'T' + from + ':00+05:30', endedAt: date + 'T' + to + ':00+05:30', requestId: key, ...extra,
+    });
+    await post(aPath + '/entries', timed('harvest-session-1', '10:00', '13:00', { agent: 'Agent', commissionRate: 20000 }));
+    await post(aPath + '/entries', timed('harvest-session-2', '13:30', '16:00'));
+    const attempts = await Promise.all([
+      call('post', aPath + '/entries', token).send(timed('harvest-overlap-a', '16:30', '17:30')),
+      call('post', bPath + '/entries', token).send(timed('harvest-overlap-b', '17:00', '18:00')),
+    ]);
+    expect(attempts.map(item => item.status).sort()).toEqual([201, 409]);
+    const winner = attempts.find(item => item.status === 201).body.data;
+    await call('delete', harvest + '/works/' + winner.workId + '/entries/' + winner._id, token).expect(200);
+    await post(bPath + '/entries', timed('harvest-session-3', '16:00', '18:00'));
+    const farmerBInvoicePreview = await get(bPath);
+    expect(farmerBInvoicePreview.summary).toMatchObject({ minutes: 120, amount: 500000 });
+    const daily = await get(harvest + '/works?date=' + date + '&machineId=' + machine._id);
+    expect(daily.summary).toMatchObject({ customers: 2, minutes: 450, revenue: 1875000 });
+    const farmerBInvoice = await post(bPath + '/invoice', {}, 200);
+    expect(farmerBInvoice).toMatchObject({ minutes: 120, total: 500000, advance: 0, pending: 500000 });
+    const expense = { date, machineId: machine._id, drawerId, categoryId: categories.find(item => item.name === 'Diesel')._id, amount: 500000, requestId: 'harvest-machine-expense' };
+    expect((await post(harvest + '/expenses', expense))._id).toBe((await post(harvest + '/expenses', expense))._id);
+    const invoice = await post(aPath + '/invoice', {}, 200);
+    expect(invoice).toMatchObject({ minutes: 330, total: 1375000, advance: 100000, pending: 1275000,
+      profile: { address: 'Test village', proprietor: 'Test proprietor', phone: '9000000000' } });
+    await post(aPath + '/entries', { date, minutes: 60, requestId: 'harvest-closed-entry' }, 409);
+    const later = await post(aPath + '/payments', { ...payment, date: tomorrow, amount: 200000, requestId: 'harvest-later-payment' });
+    expect((await post(aPath + '/invoice', { discount: 10000 }, 200))).toEqual(invoice);
+    expect((await get(aPath + '/invoice?language=te')).html).toContain(invoice.number);
+    const today = await get(harvest + '/works?date=' + date + '&machineId=' + machine._id);
+    expect(today.summary).toMatchObject({ customers: 2, minutes: 450, revenue: 1875000, received: 100000, expenses: 500000, commission: 60000, cashFlow: -400000 });
+    expect(farmerBInvoice.number).not.toBe(invoice.number);
+    const next = await get(harvest + '/works?date=' + tomorrow);
+    expect(next.summary).toMatchObject({ revenue: 0, received: 200000 });
+    await post(aPath + '/payments/' + later._id + '/reverse', { reason: 'Correcting the drawer' }, 200);
+    expect((await get(aPath)).summary.received).toBe(100000);
+    expect((await get(harvest + '/works?date=' + tomorrow)).summary.received).toBe(0);
+    const farmer = await get(harvest + '/customers/' + a.customerId);
+    expect(farmer).toMatchObject({ customer: { rate: 250000 }, outstanding: 1275000, total: 2 });
+    const followingDay = shiftDay(tomorrow, 1);
+    const followUp = await post(harvest + '/works', {
+      customerId: a.customerId, date: tomorrow, machineId: second._id, requestId: 'harvest-customer-a-follow-up',
+    });
+    expect(followUp.rate).toBe(250000);
+    const followUpPath = harvest + '/works/' + followUp._id;
+    await post(followUpPath + '/entries', {
+      date: tomorrow, startedAt: tomorrow + 'T23:00:00+05:30', endedAt: followingDay + 'T01:00:00+05:30',
+      requestId: 'harvest-overnight-session',
+    });
+    await post(followUpPath + '/entries', {
+      date: tomorrow, startedAt: tomorrow + 'T23:00:00+05:30', endedAt: followingDay + 'T01:00:00+05:30',
+      machineId: machine._id, requestId: 'harvest-other-machine-session',
+    });
+    await post(followUpPath + '/payments', { ...payment, date: tomorrow, requestId: 'harvest-follow-up-advance' });
+    const report = harvest + '/works?date=' + tomorrow;
+    const all = await get(report);
+    const primary = await get(report + '&machineId=' + second._id);
+    const secondary = await get(report + '&machineId=' + machine._id);
+    expect(all.summary).toMatchObject({ minutes: 120, revenue: 500000, received: 100000, outstanding: 900000 });
+    for (const field of ['revenue', 'received', 'outstanding']) {
+      expect(all.summary[field]).toBe(primary.summary[field] + secondary.summary[field]);
+      expect(secondary.summary[field]).toBeGreaterThan(0);
+    }
+    const nextDay = await get(harvest + '/works?date=' + followingDay);
+    expect(nextDay.summary).toMatchObject({ minutes: 120, revenue: 500000, received: 0 });
+    expect(await get(harvest + '/customers/' + a.customerId)).toMatchObject({ outstanding: 2175000, total: 3 });
+    expect((await get(base + '/works')).items).toEqual([]);
+    await put(base + '/work-settings', { ...settings, harvestingEnabled: false });
+    await call('get', aPath, token).expect(409);
+    await put(base + '/work-settings', { ...settings, harvestingEnabled: true });
+    expect((await get(aPath)).invoice.number).toBe(invoice.number);
+  }, 60000);
 
   test('settles work atomically and preserves ledger history, balances, and permissions', async () => {
     const { token } = await register(6);

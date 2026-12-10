@@ -3,6 +3,10 @@ import { Types } from 'mongoose';
 import { body, matchedData, param, query } from 'express-validator';
 import { requireAuth } from '../middlewares/auth.middleware.js';
 import validate from '../middlewares/validate.middleware.js';
+import { Machine } from '../models/Harvesting.js';
+import { renderHarvestingBill } from '../services/harvestingBill.js';
+import Work from '../models/Work.js';
+import { describeMachineExpenses, harvestingReport } from './harvesting.js';
 import Business from '../models/Business.js';
 import Transaction from '../models/Transaction.js';
 import User from '../models/User.js';
@@ -65,6 +69,23 @@ export default function adminRoutes(secret) {
     sendSuccess(res, 200, 'Businesses loaded.', data);
   });
 
+  router.get('/harvesting', query('businessId').isMongoId(), validate, async (req, res) => {
+    const businessId = new Types.ObjectId(req.query.businessId);
+    if (!await Business.exists({ _id: businessId })) throw new ApiError(404, 'Business not found.');
+    const [data, machines] = await Promise.all([
+      harvestingReport(businessId, req.query),
+      Machine.find({ businessId }).sort({ name: 1 }).lean(),
+    ]);
+    sendSuccess(res, 200, 'Harvesting records loaded.', { ...data, machines });
+  });
+  router.get('/harvesting/expenses', query('businessId').isMongoId(), query('machineId').optional().isMongoId(), query('from').optional().custom(value => !!dateValue(value)), query('to').optional().custom(value => !!dateValue(value)), paging, validate, async (req, res) => {
+    const { businessId, machineId, from, to, ...options } = matchedData(req);
+    const filter = { businessId, machineId: machineId ?? { $exists: true }, type: 'expense', isDeleted: false };
+    if (from || to) filter.date = { ...(from && { $gte: dateValue(from) }), ...(to && { $lte: dateValue(to, true) }) };
+    const data = await paginate(Transaction, filter, options);
+    data.items = await describeMachineExpenses(data.items, businessId);
+    sendSuccess(res, 200, 'Machine expenses loaded.', data);
+  });
   router.get('/works', workListRules, query('businessId').optional().isMongoId(), validate, async (req, res) => {
     const data = await listWorks(matchedData(req));
     const ids = [...new Set(data.items.map(item => String(item.businessId)))];
@@ -73,10 +94,16 @@ export default function adminRoutes(secret) {
     data.items = data.items.map(item => ({ ...item, businessName: names.get(String(item.businessId)) }));
     sendSuccess(res, 200, 'Works loaded.', data);
   });
+  router.get('/works/:workId/invoice', param('workId').isMongoId(), validate, async (req, res) => {
+    const work = await Work.findOne({ _id: req.params.workId, kind: 'harvesting' }).select('invoice cancellation').lean();
+    if (!work?.invoice) throw new ApiError(404, 'Bill unavailable.');
+    sendSuccess(res, 200, 'Bill loaded.', { html: renderHarvestingBill(work.invoice, req.query.language, Boolean(work.cancellation)) });
+  });
   router.get('/works/:workId', param('workId').isMongoId(), workHistoryRules, validate, async (req, res) => {
     const work = await workDetails({ _id: req.params.workId }, matchedData(req));
     const business = await Business.findById(work.businessId).select('name').lean();
-    sendSuccess(res, 200, 'Work loaded.', { ...work, businessName: business?.name });
+    const machine = work.machineId ? await Machine.findOne({ _id: work.machineId, businessId: work.businessId }).lean() : null;
+    sendSuccess(res, 200, 'Work loaded.', { ...work, machine, businessName: business?.name });
   });
 
   router.get('/transactions', paging, ledgerFilters, validate, async (req, res) => {

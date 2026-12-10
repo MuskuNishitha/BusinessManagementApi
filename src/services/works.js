@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import Business from '../models/Business.js';
 import Category from '../models/Category.js';
+import Drawer from '../models/Drawer.js';
 import Transaction from '../models/Transaction.js';
 import Work, {
   WorkEntry,
@@ -53,7 +54,22 @@ const requestKey = (value) => {
 
 export function presentWork(work) {
   const { revision, totals, ...fields } = work;
-  return { ...fields, revision, summary: workSummary(totals) };
+  const summary = workSummary({ ...totals, expenses: (totals?.expenses ?? 0) + (totals?.wage ?? 0) });
+  if (fields.kind === 'harvesting') {
+    summary.minutes = totals?.minutes ?? 0;
+    summary.wages = totals?.wage ?? 0;
+    summary.commissionPaid = totals?.commissionPaid ?? 0;
+    summary.commissionPending = summary.commission - summary.commissionPaid;
+    summary.wagesPaid = totals?.wagesPaid ?? 0;
+    summary.wagesPending = summary.wages - summary.wagesPaid;
+    summary.units = summary.minutes / 60;
+    summary.credit = Math.max(0, -summary.customerPending);
+    summary.customerPending = Math.max(0, summary.customerPending);
+    summary.paymentStatus = !summary.customerPending && (summary.received > 0 || fields.status === 'completed')
+      ? 'paid'
+      : summary.received > 0 ? 'partial' : 'unpaid';
+  }
+  return { ...fields, revision, summary };
 }
 
 export function presentPayment(payment) {
@@ -65,6 +81,7 @@ export function presentPayment(payment) {
 export async function listWorks({
   businessId,
   status,
+  kind,
   q,
   page = 1,
   limit = 25,
@@ -72,6 +89,7 @@ export async function listWorks({
   const filter = {
     ...(businessId && { businessId }),
     ...(status && { status }),
+    ...(kind && { kind: kind === 'regular' ? { $ne: 'harvesting' } : kind }),
   };
   if (q) {
     const pattern = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
@@ -79,6 +97,7 @@ export async function listWorks({
   }
   const [items, total] = await Promise.all([
     Work.find(filter)
+      .select('-invoice -harvestingAudit')
       .sort({ createdAt: -1, _id: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
@@ -99,7 +118,8 @@ export async function workDetails(
       const work = await Work.findOne(filter).session(session).lean();
       if (!work) missing('Work not found.');
       const scope = { businessId: work.businessId, workId: work._id };
-      const entries = await WorkEntry.find(scope)
+      const activeEntries = { ...scope, removedAt: null };
+      const entries = await WorkEntry.find(activeEntries)
         .sort({ date: -1, _id: -1 })
         .skip((entryPage - 1) * historyLimit)
         .limit(historyLimit)
@@ -111,7 +131,7 @@ export async function workDetails(
         .limit(historyLimit)
         .session(session)
         .lean();
-      const entryTotal = await WorkEntry.countDocuments(scope).session(session);
+      const entryTotal = await WorkEntry.countDocuments(activeEntries).session(session);
       const paymentTotal =
         await WorkPayment.countDocuments(scope).session(session);
       const paidTargets = await WorkPayment.aggregate([
@@ -124,14 +144,14 @@ export async function workDetails(
         },
         {
           $group: {
-            _id: { entryId: '$entryId', expenseId: '$expenseId' },
+            _id: { entryId: '$entryId', expenseId: '$expenseId', kind: '$kind' },
             amount: { $sum: '$amount' },
           },
         },
       ]).session(session);
       const paidByTarget = Object.fromEntries(
         paidTargets.map((item) => [
-          String(item._id.expenseId ?? item._id.entryId),
+          (item._id.kind === 'wage' ? 'wage:' : '') + String(item._id.expenseId ?? item._id.entryId),
           item.amount,
         ]),
       );
@@ -164,6 +184,14 @@ export async function requireWorksEnabled(businessId, session) {
   ) {
     conflict('Work Management is disabled for this business.');
   }
+}
+
+export async function requireHarvesting(businessId, session) {
+  if (!(await Business.exists({
+    _id: businessId,
+    'workManagement.enabled': true,
+    'workManagement.harvestingEnabled': true,
+  }).session(session ?? null))) conflict('Harvesting Management is disabled for this business.');
 }
 
 export function workFields(input) {
@@ -206,7 +234,7 @@ export function workFields(input) {
   return fields;
 }
 
-async function withWork(scope, update) {
+export async function withWork(scope, update) {
   return mongoose.connection.transaction(async (session) => {
     // Every financial or work mutation writes this document first to serialize settlement and edits.
     const work = await Work.findOneAndUpdate(
@@ -261,7 +289,7 @@ export async function changeWork(scope, input) {
 const expenseTotal = (entry) =>
   entry.expenses.reduce((sum, expense) => sum + expense.amount, 0);
 
-function updateTotals(work, changes) {
+export function updateTotals(work, changes) {
   const totals = { ...work.totals };
   for (const [key, delta] of Object.entries(changes)) {
     totals[key] = (totals[key] ?? 0) + delta;
@@ -273,12 +301,12 @@ function updateTotals(work, changes) {
       invalid('Work totals exceed the supported range.');
     }
   }
-  if ((totals.received ?? 0) > (totals.amount ?? 0))
+  if (work.kind !== 'harvesting' && (totals.received ?? 0) > (totals.amount ?? 0))
     conflict('Work amount cannot be below customer payments already received.');
   work.totals = totals;
 }
 
-function saveTotals(work, session) {
+export function saveTotals(work, session) {
   return Work.updateOne(
     { _id: work._id, businessId: work.businessId },
     { $set: { totals: work.totals } },
@@ -399,7 +427,7 @@ export async function writeWorkEntry(scope, entryId, input, userId) {
 async function insertPayment(work, scope, input, userId, session) {
   const kind = choice(
     input.kind,
-    ['customer', 'commission', 'expense'],
+    work.kind === 'harvesting' ? ['customer', 'commission', 'wage'] : ['customer', 'commission', 'expense'],
     'payment type',
   );
   const amount = paise(input.amount, 'Payment', 1);
@@ -412,7 +440,7 @@ async function insertPayment(work, scope, input, userId, session) {
   let categoryId;
   let outstanding = workSummary(work.totals).customerPending;
   if (entryId) {
-    const entry = await WorkEntry.findOne({ ...scope, _id: entryId }).session(
+    const entry = await WorkEntry.findOne({ ...scope, _id: entryId, removedAt: null }).session(
       session,
     );
     if (!entry) missing('Daily entry not found.');
@@ -431,9 +459,9 @@ async function insertPayment(work, scope, input, userId, session) {
       },
       { $group: { _id: null, amount: { $sum: '$amount' } } },
     ]).session(session);
-    outstanding = (expense?.amount ?? entry.commission) - (paid?.amount ?? 0);
+    outstanding = (expense?.amount ?? (kind === 'wage' ? entry.wage ?? 0 : entry.commission)) - (paid?.amount ?? 0);
   }
-  if (amount > outstanding) conflict('Payment exceeds the outstanding amount.');
+  if (amount > outstanding && !(work.kind === 'harvesting' && kind === 'customer')) conflict('Payment exceeds the outstanding amount.');
   categoryId ??= ref(input.categoryId, 'payment category');
   await validateLedgerReferences({
     ...scope,
@@ -443,9 +471,11 @@ async function insertPayment(work, scope, input, userId, session) {
     session,
     existing: kind === 'expense' ? { categoryId } : undefined,
   });
+  const drawer = work.kind === 'harvesting' ? await Drawer.findOne({ _id: drawerId, businessId: scope.businessId }).select('type name').session(session).lean() : null;
   const fields = {
     ...scope,
     requestId: input.requestId,
+    ...(drawer && { drawerName: drawer.name, method: drawer.type }),
     kind,
     entryId,
     expenseId,
@@ -470,7 +500,10 @@ async function insertPayment(work, scope, input, userId, session) {
     createdBy: userId,
     note: fields.note || `Work payment: ${work.name}`,
   }).save({ session });
-  updateTotals(work, { [kind === 'customer' ? 'received' : 'paid']: amount });
+  updateTotals(work, {
+    [kind === 'customer' ? 'received' : 'paid']: amount,
+    ...(work.kind === 'harvesting' && kind !== 'customer' && { [kind === 'wage' ? 'wagesPaid' : 'commissionPaid']: amount }),
+  });
   return payment;
 }
 
@@ -482,6 +515,10 @@ export async function recordWorkPayment(scope, input, userId) {
       requestId,
     }).session(session);
     if (existing) return existing;
+    if (work.kind === 'harvesting') {
+      await requireHarvesting(work.businessId, session);
+      if (work.status === 'cancelled') conflict('Cancelled work cannot accept payments.');
+    }
     const payment = await insertPayment(
       work,
       refScope,
@@ -503,6 +540,7 @@ export async function reverseWorkPayment(scope, paymentId, reason, userId) {
     }).session(session);
     if (!payment) missing('Work payment not found.');
     if (payment.reversedAt) return payment;
+    if (work.kind === 'harvesting') await requireHarvesting(work.businessId, session);
     const result = await Transaction.updateOne(
       {
         ...refScope,
@@ -523,6 +561,7 @@ export async function reverseWorkPayment(scope, paymentId, reason, userId) {
     await payment.save({ session });
     updateTotals(work, {
       [payment.kind === 'customer' ? 'received' : 'paid']: -payment.amount,
+      ...(work.kind === 'harvesting' && payment.kind !== 'customer' && { [payment.kind === 'wage' ? 'wagesPaid' : 'commissionPaid']: -payment.amount }),
     });
     await saveTotals(work, session);
     return payment;
